@@ -56,13 +56,14 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var speechService: SpeechService? = null
     private var mediaPlayer: MediaPlayer? = null
     private var isModelReady: Boolean = false
+    private var isFallbackSystemActive: Boolean = false
 
     // लोकल/सिस्टम SpeechRecognizer और बोलने-सुनने की टाइमिंग के लिए वेरिएबल्स
     private var systemSpeechRecognizer: SpeechRecognizer? = null
     private var isSystemListening: Boolean = false
     private var isMarcoSpeaking: Boolean = false
     private var isPausedByUser: Boolean = false
-    private val useSystemSpeechRecognizer: Boolean = true
+    private val useSystemSpeechRecognizer: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isActivityDestroyed: Boolean = false
 
@@ -85,6 +86,11 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         "सर... आपने जो बात कही है... वह हमारे पास मौजूद नहीं है... अगर आप चाहें... तो इसे सेव कर सकते हैं..."
     private val noExactMatchEnglish =
         "Sir... what you have said... is not available with us... if you want... you can save it..."
+
+    private val similarMatchIntroHindi =
+        "सर ठीक वही चीज तो नहीं मिली है, लेकिन इससे मिलती-जुलती ये जानकारी मौजूद है।"
+    private val similarMatchIntroEnglish =
+        "Sir, I didn't find the exact match, but here is similar information."
 
     private val fiveHundredMeterPromptHindi =
         "सर, आप 500 मीटर की दूरी तय कर चुके हैं। अब इसके आगे अगर लोकेशन सेव करवानी है तो ओपन नेटवर्क करो ताकि मैं इस जगह को उस जगह को जो है अपने लोकल में संभालूं।"
@@ -123,18 +129,53 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         setContentView(layout)
 
         initOfflineTts()
-        if (useSystemSpeechRecognizer) {
-            setupLocalSystemSpeechRecognizer()
-        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), PERMISSION_REQUEST_CODE)
         } else {
-            if (useSystemSpeechRecognizer) {
-                scheduleLocalSystemListenRestart(800L)
-            } else {
-                initVoskModel()
+            startPrimaryOrFallbackListening()
+        }
+    }
+
+    private fun startPrimaryOrFallbackListening() {
+        if (useSystemSpeechRecognizer) {
+            activateFallbackSystemRecognizer(800L)
+        } else {
+            initVoskModel()
+        }
+    }
+
+    private fun activateFallbackSystemRecognizer(delayMs: Long = 600L) {
+        isFallbackSystemActive = true
+        setupLocalSystemSpeechRecognizer()
+        scheduleLocalSystemListenRestart(delayMs)
+    }
+
+    private fun pauseListeningForSpeech() {
+        if (isModelReady && !isFallbackSystemActive) {
+            try {
+                speechService?.stop()
+            } catch (_: Exception) {
             }
+        }
+        stopSystemListeningForSpeech()
+    }
+
+    private fun resumeListeningAfterSpeech(delayMs: Long = RESTART_LISTEN_DELAY_MS) {
+        if (isActivityDestroyed || isPausedByUser || isMarcoSpeaking) return
+        if (isModelReady && !isFallbackSystemActive) {
+            mainHandler.removeCallbacksAndMessages(null)
+            mainHandler.postDelayed({
+                if (!isActivityDestroyed && !isPausedByUser && !isMarcoSpeaking && isModelReady && !isFallbackSystemActive) {
+                    try {
+                        speechService?.startListening(this)
+                    } catch (_: Exception) {
+                        activateFallbackSystemRecognizer(500L)
+                    }
+                }
+            }, delayMs)
+        } else {
+            scheduleLocalSystemListenRestart(delayMs)
         }
     }
 
@@ -149,11 +190,11 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     private fun scheduleLocalSystemListenRestart(delayMs: Long = RESTART_LISTEN_DELAY_MS) {
-        if (!useSystemSpeechRecognizer || isActivityDestroyed || isPausedByUser) return
+        if (isActivityDestroyed || isPausedByUser) return
         if (isMarcoSpeaking) return
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
-            if (!isActivityDestroyed && useSystemSpeechRecognizer && !isMarcoSpeaking && !isPausedByUser) {
+            if (!isActivityDestroyed && !isMarcoSpeaking && !isPausedByUser) {
                 startLocalSystemListening()
             }
         }, delayMs)
@@ -178,7 +219,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                     }
                     isSystemListening = true
                     runOnUiThread {
-                        statusText.text = "$startupHindi सुन रहा हूँ..."
+                        statusText.text = "$startupHindi (बैकअप कान) सुन रहा हूँ..."
                     }
                 }
 
@@ -280,18 +321,18 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isMarcoSpeaking = true
-                        stopSystemListeningForSpeech()
+                        pauseListeningForSpeech()
                     }
 
                     override fun onDone(utteranceId: String?) {
                         isMarcoSpeaking = false
-                        scheduleLocalSystemListenRestart(550L)
+                        resumeListeningAfterSpeech(550L)
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         isMarcoSpeaking = false
-                        scheduleLocalSystemListenRestart(550L)
+                        resumeListeningAfterSpeech(550L)
                     }
                 })
                 ttsReady = true
@@ -317,11 +358,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
             if (audioGranted) {
-                if (useSystemSpeechRecognizer) {
-                    scheduleLocalSystemListenRestart(350L)
-                } else {
-                    initVoskModel()
-                }
+                startPrimaryOrFallbackListening()
             } else {
                 runOnUiThread {
                     statusText.text = "$startupHindi (माइक अनुमति दें)"
@@ -361,10 +398,9 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 copiedCount = copyAssetFolder(assets, "model-en-us", outDir.absolutePath)
 
                 if (copiedCount == 0) {
-                    val rootAssets = assets.list("")?.joinToString(", ") ?: "खाली"
-                    val modelAssets = assets.list("model-en-us")?.joinToString(", ") ?: "नहीं मिला"
                     runOnUiThread {
-                        statusText.text = "एसेट में फ़ाइलें नहीं मिलीं (कॉपी: 0)\nAssets root: $rootAssets\nmodel-en-us: $modelAssets"
+                        statusText.text = "$startupHindi\nVosk मॉडल नहीं मिला, बैकअप स्पीच रिकग्निशन चालू किया जा रहा है..."
+                        activateFallbackSystemRecognizer(600L)
                     }
                     return@Thread
                 }
@@ -373,15 +409,18 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 recognizer = Recognizer(model, SAMPLE_RATE)
                 speechService = SpeechService(recognizer, SAMPLE_RATE)
                 isModelReady = true
+                isFallbackSystemActive = false
                 runOnUiThread {
-                    statusText.text = "$startupHindi सुन रहा हूँ..."
+                    statusText.text = "$startupHindi (Vosk) सुन रहा हूँ..."
                 }
-                speechService?.startListening(this)
-            } catch (e: Exception) {
-                val info = inspectModelDir(outDir)
-                val traceLines = e.stackTraceToString().lines().take(4).joinToString("\n")
+                if (!isMarcoSpeaking && !isPausedByUser) {
+                    speechService?.startListening(this)
+                }
+            } catch (_: Exception) {
+                isModelReady = false
                 runOnUiThread {
-                    statusText.text = "एरर: ${e.message}\nकॉपी हुई फ़ाइलें: $copiedCount\n\n$info\n\n$traceLines"
+                    statusText.text = "$startupHindi\nVosk लोड नहीं हो सका, बैकअप स्पीच रिकग्निशन चालू किया जा रहा है..."
+                    activateFallbackSystemRecognizer(600L)
                 }
             }
         }.start()
@@ -459,7 +498,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         return asciiLetters > 0
     }
 
-    // नया फीचर: दिन (Day) और तारीख (Date) निकालने वाले हेल्पर फ़ंक्शन्स
+    // दिन (Day) और तारीख (Date) निकालने वाले हेल्पर फ़ंक्शन्स
     private fun getCurrentDayText(isEnglish: Boolean): String {
         val now = Date()
         val engDay = SimpleDateFormat("EEEE", Locale.ENGLISH).format(now)
@@ -678,6 +717,98 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
     }
 
+    // लोकल डेटाबेस (learned_knowledge) में समझाई गई बात सेव करने वाला हिस्सा
+    private fun parseTeachStatement(rawText: String): Pair<String, String>? {
+        val cleaned = rawText.trim()
+        val lower = cleaned.lowercase(Locale.ROOT)
+
+        val triggers = listOf(
+            "yaad rakho ", "yad rakho ", "याद रखो ",
+            "samjha do ", "समझा दो ", "sekh lo ", "seekh lo ", "सीख लो ",
+            "save karo ", "सेव करो ", "remember "
+        )
+        val separators = listOf(
+            " ka jawab hai ", " ka matlab hai ", " ka arth hai ", " matlab ",
+            " का जवाब है ", " का मतलब है ", " का अर्थ है ", " मतलब ",
+            " answer is ", " means ", " is "
+        )
+
+        var body = cleaned
+        for (t in triggers) {
+            val idx = lower.indexOf(t)
+            if (idx >= 0) {
+                body = cleaned.substring(idx + t.length).trim()
+                break
+            }
+        }
+
+        val bodyLower = body.lowercase(Locale.ROOT)
+        for (sep in separators) {
+            val sepIdx = bodyLower.indexOf(sep)
+            if (sepIdx > 0) {
+                val questionPart = body.substring(0, sepIdx).trim()
+                val answerPart = body.substring(sepIdx + sep.length).trim()
+                val qNorm = normalizeText(questionPart)
+                if (qNorm.isNotBlank() && answerPart.isNotBlank()) {
+                    return Pair(qNorm, answerPart)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun saveLearnedKnowledge(questionNorm: String, answer: String): Boolean {
+        if (questionNorm.isBlank() || answer.isBlank()) return false
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("question_norm", questionNorm)
+            put("answer", answer)
+            put("created_at", System.currentTimeMillis())
+        }
+        val rowId = db.insertWithOnConflict(
+            "learned_knowledge",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+        return rowId != -1L
+    }
+
+    // बिल्कुल वही बात (exact normalized phrase) पहले से मेमोरी में मौजूद है या नहीं
+    private fun isExactPhraseAlreadySaved(phraseNorm: String): Boolean {
+        if (phraseNorm.isBlank()) return false
+        val db = dbHelper.readableDatabase
+        val cursor = db.rawQuery(
+            "SELECT 1 FROM learned_knowledge WHERE question_norm = ? LIMIT 1",
+            arrayOf(phraseNorm)
+        )
+        cursor.use {
+            return it.moveToFirst()
+        }
+    }
+
+    // बोली गई नई बात को (यदि बिल्कुल सेम शब्द पहले से मौजूद नहीं हैं) लोकल मेमोरी में सेव करना
+    // Return: "SAVED" | "ALREADY_EXISTS" | "FAILED"
+    private fun recordSpokenPhraseIfNew(rawPhrase: String, phraseNorm: String): String {
+        if (phraseNorm.isBlank()) return "FAILED"
+        if (isExactPhraseAlreadySaved(phraseNorm)) {
+            return "ALREADY_EXISTS"
+        }
+        val db = dbHelper.writableDatabase
+        val values = ContentValues().apply {
+            put("question_norm", phraseNorm)
+            put("answer", rawPhrase.trim())
+            put("created_at", System.currentTimeMillis())
+        }
+        val rowId = db.insertWithOnConflict(
+            "learned_knowledge",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_IGNORE
+        )
+        return if (rowId != -1L) "SAVED" else "ALREADY_EXISTS"
+    }
+
     private fun findExactLearnedAnswer(queryNormalized: String): String? {
         val db = dbHelper.readableDatabase
         val cursor = db.rawQuery(
@@ -770,6 +901,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             }
             runOnUiThread { statusText.text = reply }
             if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            resumeListeningAfterSpeech(500L)
             return
         }
 
@@ -778,7 +910,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             normalized.contains("chup raho") || normalized.contains("pause") || normalized.contains("stop listening")
         if (isPause && canRunCommand("pause_marco")) {
             isPausedByUser = true
-            stopSystemListeningForSpeech()
+            pauseListeningForSpeech()
             val reply = if (isEnglish) {
                 "Standing by, sir. Say start work whenever you need me."
             } else {
@@ -789,16 +921,24 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             return
         }
 
-        // हालचाल पूछना
-        val isHowAreYou = normalized.contains("kaise ho") || normalized.contains("kaisa hai") ||
-            normalized.contains("कैसे हो") || normalized.contains("how are you") || normalized.contains("how r u")
-        if (isHowAreYou && canRunCommand("how_are_you")) {
-            val reply = if (isEnglish) {
-                "I am good, sir. I enjoy talking to you."
+        // लोकल को समझाकर सवाल-जवाब जमा करने वाला फीचर
+        val teachPair = parseTeachStatement(rawHeard)
+        if (teachPair != null && canRunCommand("teach_local")) {
+            val saved = saveLearnedKnowledge(teachPair.first, teachPair.second)
+            val reply = if (saved) {
+                if (isEnglish) {
+                    "Understood, sir. I have saved this in local memory."
+                } else {
+                    "जी सर, मैंने यह बात समझ ली है और लोकल मेमोरी में जमा कर ली है।"
+                }
             } else {
-                "जी सर, मैं ठीक हूँ। आपसे बात करके मुझे अच्छा लगता है।"
+                if (isEnglish) {
+                    "Sir, I could not save that in local memory."
+                } else {
+                    "सर, यह बात लोकल मेमोरी में सेव नहीं हो सकी।"
+                }
             }
-            runOnUiThread { statusText.text = reply }
+            runOnUiThread { statusText.text = "$reply\n[${teachPair.first} → ${teachPair.second}]" }
             if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
             return
         }
@@ -862,7 +1002,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             return
         }
 
-        // नया फीचर: दिन (Day) पूछना
+        // दिन (Day) पूछना
         val isDayQuery = normalized.contains("kaun sa din") || normalized.contains("kaunsa din") ||
             normalized.contains("kon sa din") || normalized.contains("konsa din") ||
             normalized.contains("कौन सा दिन") || normalized.contains("कौनसा दिन") ||
@@ -875,7 +1015,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             return
         }
 
-        // नया फीचर: तारीख (Date) पूछना
+        // तारीख (Date) पूछना
         val isDateQuery = normalized.contains("kya tarikh") || normalized.contains("kya tarik") ||
             normalized.contains("kaun si tarikh") || normalized.contains("konsi tarikh") ||
             normalized.contains("क्या तारीख") || normalized.contains("कौन सी तारीख") ||
@@ -926,12 +1066,38 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             return
         }
 
-        // अतिरिक्त ऑफ़लाइन बातचीत के वाक्य (~350 शब्द संवाद लॉजिक)
+        // अतिरिक्त ऑफ़लाइन बातचीत के वाक्य
         val extraReply = getExtraOfflineConversationReply(normalized, isEnglish)
         if (extraReply != null && canRunCommand("extra_chat")) {
             runOnUiThread { statusText.text = extraReply }
             if (shouldSpeakOnce(extraReply)) speak(extraReply, speak = true, isEnglish = isEnglish)
             return
+        }
+
+        // बोली गई बात को लोकल मेमोरी में जमा करना:
+        // बिल्कुल वही सेम शब्द पहले से हैं -> सेव नहीं करेगा।
+        // अलग या नए शब्द हैं -> लोकल मेमोरी में सेव करेगा।
+        if (canRunCommand("record_spoken_memory")) {
+            val status = recordSpokenPhraseIfNew(rawHeard, normalized)
+            if (status == "ALREADY_EXISTS") {
+                val alreadyReply = if (isEnglish) {
+                    "Sir, these exact words are already in local memory, so I will not save them again."
+                } else {
+                    "सर, यह बिल्कुल वही शब्द पहले से मेमोरी में मौजूद हैं, इसलिए दोबारा सेव नहीं करूँगा।"
+                }
+                runOnUiThread { statusText.text = "$alreadyReply\n[$rawHeard]" }
+                if (shouldSpeakOnce(alreadyReply)) speak(alreadyReply, speak = true, isEnglish = isEnglish)
+                return
+            } else if (status == "SAVED") {
+                val savedReply = if (isEnglish) {
+                    "Saved in local memory, sir."
+                } else {
+                    "सर, यह बात लोकल मेमोरी में सेव कर ली गई है।"
+                }
+                runOnUiThread { statusText.text = "$savedReply\n[$rawHeard]" }
+                if (shouldSpeakOnce(savedReply)) speak(savedReply, speak = true, isEnglish = isEnglish)
+                return
+            }
         }
 
         // सीखे हुए सवाल-जवाब (पूरा मैच)
@@ -945,14 +1111,14 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         // मिलती-जुलती जानकारी (60% मैच)
         val similarAnswers = findSimilarLearnedAnswers(normalized)
         if (similarAnswers.isNotEmpty() && canRunCommand("learned_similar")) {
-            val intro = if (isEnglish) noExactMatchEnglish else noExactMatchHindi
+            val intro = if (isEnglish) similarMatchIntroEnglish else similarMatchIntroHindi
             val fullText = "$intro\n\n• " + similarAnswers.joinToString("\n• ")
             runOnUiThread { statusText.text = fullText }
             if (shouldSpeakOnce(intro)) speak(intro, speak = true, isEnglish = isEnglish)
             return
         }
 
-        // नया फीचर: लोकल में कोई बात न मिलने पर सेव करने के सुझाव वाला डायलॉग
+        // लोकल में कोई बात न मिलने पर सेव करने के सुझाव वाला डायलॉग
         if (canRunCommand("not_found_save_prompt")) {
             val fallbackReply = if (isEnglish) noExactMatchEnglish else noExactMatchHindi
             runOnUiThread { statusText.text = fallbackReply }
@@ -970,9 +1136,9 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
         if (norm.contains("madad") || norm.contains("मदद") || norm.contains("help") || norm.contains("kya kar sakte")) {
             return if (isEnglish) {
-                "Sir, I can check time and battery, save home, track 500 meters, show visit history, and recall local notes."
+                "Sir, I can check time and battery, save home, track 500 meters, show visit history, learn new notes, and recall local notes."
             } else {
-                "सर, मैं टाइम और बैटरी बता सकता हूँ, घर सेव कर सकता हूँ, 500 मीटर दूरी देख सकता हूँ, विज़िट रिकॉर्ड बता सकता हूँ और सेव बातें सुना सकता हूँ।"
+                "सर, मैं टाइम और बैटरी बता सकता हूँ, घर सेव कर सकता हूँ, 500 मीटर दूरी देख सकता हूँ, विज़िट रिकॉर्ड बता सकता हूँ, नई बातें जमा कर सकता हूँ और सेव बातें सुना सकता हूँ।"
             }
         }
         if (norm.contains("shukriya") || norm.contains("dhanyawad") || norm.contains("शुक्रिया") || norm.contains("धन्यवाद") || norm.contains("thank you") || norm.contains("thanks")) {
@@ -1003,21 +1169,26 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     override fun onResult(hypothesis: String?) {
-        if (isMarcoSpeaking) return
+        if (isMarcoSpeaking || isPausedByUser) return
         processHeardUtterance(extractHeardText(hypothesis))
     }
 
-    override fun onFinalResult(hypothesis: String?) {}
+    override fun onFinalResult(hypothesis: String?) {
+        if (isMarcoSpeaking || isPausedByUser) return
+        processHeardUtterance(extractHeardText(hypothesis))
+    }
+
     override fun onPartialResult(hypothesis: String?) {}
 
     override fun onError(exception: Exception?) {
         runOnUiThread {
-            statusText.text = "सुनने में दिक्कत: ${exception?.message}"
+            statusText.text = "$startupHindi\nVosk में दिक्कत, बैकअप स्पीच रिकग्निशन चालू किया जा रहा है..."
+            activateFallbackSystemRecognizer(600L)
         }
     }
 
     override fun onTimeout() {
-        if (isModelReady && !isMarcoSpeaking) {
+        if (isModelReady && !isMarcoSpeaking && !isPausedByUser && !isFallbackSystemActive) {
             speechService?.startListening(this)
         }
     }
@@ -1025,7 +1196,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     fun speak(text: String, speak: Boolean = true, isEnglish: Boolean = false) {
         if (!speak || text.isBlank()) return
         isMarcoSpeaking = true
-        stopSystemListeningForSpeech()
+        pauseListeningForSpeech()
 
         val hasElevenLabsKey = elevenLabsApiKey.isNotBlank() && elevenLabsApiKey != "YOUR_ELEVENLABS_API_KEY"
         if (hasElevenLabsKey) {
@@ -1039,7 +1210,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         runOnUiThread {
             if (!ttsReady || text.isBlank()) {
                 isMarcoSpeaking = false
-                scheduleLocalSystemListenRestart(500L)
+                resumeListeningAfterSpeech(500L)
                 return@runOnUiThread
             }
             configureTtsLanguage(isEnglish)
@@ -1104,7 +1275,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
                     isMarcoSpeaking = false
-                    scheduleLocalSystemListenRestart(550L)
+                    resumeListeningAfterSpeech(550L)
                 }
                 setOnErrorListener { _, _, _ ->
                     isMarcoSpeaking = false
