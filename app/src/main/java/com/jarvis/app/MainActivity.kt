@@ -78,13 +78,13 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var pending500mLat: Double? = null
     private var pending500mLng: Double? = null
 
-    private val startupHindi = "आई एम मार्को सर, सभी सिस्टम एक्टिव हैं।"
-    private val startupEnglish = "I'm Marco, sir. All systems are active."
+    private val startupHindi = "I am Marco, sir... सभी सिस्टम... एक्टिव हैं..."
+    private val startupEnglish = "I'm Marco, sir... All systems are active..."
 
     private val noExactMatchHindi =
-        "सर ठीक वही चीज तो नहीं मिली है, लेकिन इससे मिलती-जुलती ये जानकारी मौजूद है।"
+        "सर... आपने जो बात कही है... वह हमारे पास मौजूद नहीं है... अगर आप चाहें... तो इसे सेव कर सकते हैं..."
     private val noExactMatchEnglish =
-        "Sir, I didn't find the exact match, but here is similar information."
+        "Sir... what you have said... is not available with us... if you want... you can save it..."
 
     private val fiveHundredMeterPromptHindi =
         "सर, आप 500 मीटर की दूरी तय कर चुके हैं। अब इसके आगे अगर लोकेशन सेव करवानी है तो ओपन नेटवर्क करो ताकि मैं इस जगह को उस जगह को जो है अपने लोकल में संभालूं।"
@@ -276,6 +276,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         tts = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 configureTtsLanguage(isEnglish = false)
+                tts?.setSpeechRate(0.86f)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isMarcoSpeaking = true
@@ -456,6 +457,37 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         if (devanagariLetters > 0) return false
         val asciiLetters = text.count { it in 'a'..'z' || it in 'A'..'Z' }
         return asciiLetters > 0
+    }
+
+    // नया फीचर: दिन (Day) और तारीख (Date) निकालने वाले हेल्पर फ़ंक्शन्स
+    private fun getCurrentDayText(isEnglish: Boolean): String {
+        val now = Date()
+        val engDay = SimpleDateFormat("EEEE", Locale.ENGLISH).format(now)
+        if (isEnglish) {
+            return "Sir... today is... $engDay..."
+        }
+        val hindiDay = when (engDay.lowercase(Locale.ROOT)) {
+            "monday" -> "सोमवार"
+            "tuesday" -> "मंगलवार"
+            "wednesday" -> "बुधवार"
+            "thursday" -> "गुरुवार"
+            "friday" -> "जुमा"
+            "saturday" -> "शनिवार"
+            "sunday" -> "इतवार"
+            else -> engDay
+        }
+        return "सर... आज... $hindiDay... है..."
+    }
+
+    private fun getCurrentDateText(isEnglish: Boolean): String {
+        val now = Date()
+        return if (isEnglish) {
+            val formatted = SimpleDateFormat("MMMM d, yyyy", Locale.ENGLISH).format(now)
+            "Sir... today's date is... $formatted..."
+        } else {
+            val formatted = SimpleDateFormat("d MMMM yyyy", Locale("hi", "IN")).format(now)
+            "सर... आज की तारीख... $formatted... है..."
+        }
     }
 
     private fun getCurrentLocation(): Location? {
@@ -830,6 +862,32 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             return
         }
 
+        // नया फीचर: दिन (Day) पूछना
+        val isDayQuery = normalized.contains("kaun sa din") || normalized.contains("kaunsa din") ||
+            normalized.contains("kon sa din") || normalized.contains("konsa din") ||
+            normalized.contains("कौन सा दिन") || normalized.contains("कौनसा दिन") ||
+            normalized.contains("aaj ka din") || normalized.contains("आज का दिन") ||
+            normalized.contains("what day") || normalized.contains("which day") || normalized.contains("day today")
+        if (isDayQuery && canRunCommand("day")) {
+            val reply = getCurrentDayText(isEnglish)
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // नया फीचर: तारीख (Date) पूछना
+        val isDateQuery = normalized.contains("kya tarikh") || normalized.contains("kya tarik") ||
+            normalized.contains("kaun si tarikh") || normalized.contains("konsi tarikh") ||
+            normalized.contains("क्या तारीख") || normalized.contains("कौन सी तारीख") ||
+            normalized.contains("aaj ki tarikh") || normalized.contains("आज की तारीख") ||
+            normalized.contains("what date") || normalized.contains("date today")
+        if (isDateQuery && canRunCommand("date")) {
+            val reply = getCurrentDateText(isEnglish)
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
         // टाइम पूरा होने की सूचना ("आपका टाइम हो गया" / "time is up")
         val isTimeUp = (normalized.contains("time") && normalized.contains("up")) ||
             (normalized.contains("टाइम") && normalized.contains("हो गया")) ||
@@ -891,6 +949,14 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             val fullText = "$intro\n\n• " + similarAnswers.joinToString("\n• ")
             runOnUiThread { statusText.text = fullText }
             if (shouldSpeakOnce(intro)) speak(intro, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // नया फीचर: लोकल में कोई बात न मिलने पर सेव करने के सुझाव वाला डायलॉग
+        if (canRunCommand("not_found_save_prompt")) {
+            val fallbackReply = if (isEnglish) noExactMatchEnglish else noExactMatchHindi
+            runOnUiThread { statusText.text = fallbackReply }
+            if (shouldSpeakOnce(fallbackReply)) speak(fallbackReply, speak = true, isEnglish = isEnglish)
         }
     }
 
