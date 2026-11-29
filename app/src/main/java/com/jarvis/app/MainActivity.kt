@@ -16,6 +16,8 @@ import android.media.MediaPlayer
 import android.os.BatteryManager
 import android.os.Bundle
 import android.os.SystemClock
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -50,6 +52,11 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var speechService: SpeechService? = null
     private var mediaPlayer: MediaPlayer? = null
     private var isModelReady: Boolean = false
+
+    // लोकल/सिस्टम SpeechRecognizer के लिए वेरिएबल्स
+    private var systemSpeechRecognizer: SpeechRecognizer? = null
+    private var isSystemListening: Boolean = false
+    private val useSystemSpeechRecognizer: Boolean = true
 
     private var lastCommandKey: String = ""
     private var lastCommandTimeMs: Long = 0L
@@ -103,11 +110,97 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         setContentView(layout)
 
         initOfflineTts()
+        if (useSystemSpeechRecognizer) {
+            setupLocalSystemSpeechRecognizer()
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), PERMISSION_REQUEST_CODE)
         } else {
-            initVoskModel()
+            if (useSystemSpeechRecognizer) {
+                startLocalSystemListening()
+            } else {
+                initVoskModel()
+            }
+        }
+    }
+
+    private fun setupLocalSystemSpeechRecognizer() {
+        val appContext = applicationContext
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            runOnUiThread {
+                statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। (लोकल स्पीच रिकग्निशन उपलब्ध नहीं)"
+            }
+            return
+        }
+
+        systemSpeechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+            setRecognitionListener(object : android.speech.RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isSystemListening = true
+                    runOnUiThread {
+                        statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। सुन रहा हूँ..."
+                    }
+                }
+
+                override fun onBeginningOfSpeech() {}
+
+                override fun onRmsChanged(rmsdB: Float) {}
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    isSystemListening = false
+                }
+
+                override fun onError(error: Int) {
+                    isSystemListening = false
+                    runOnUiThread {
+                        statusText.text = "सुनने में दिक्कत (कोड: $error)"
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isSystemListening = false
+                    val heard = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+                    if (heard.isNotBlank()) {
+                        processHeardUtterance(heard)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {}
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+    }
+
+    private fun startLocalSystemListening() {
+        val appContext = applicationContext
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            runOnUiThread {
+                statusText.text = "Didn't have the speech recognizer"
+            }
+            return
+        }
+        if (systemSpeechRecognizer == null) {
+            setupLocalSystemSpeechRecognizer()
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+
+        runOnUiThread {
+            systemSpeechRecognizer?.startListening(intent)
         }
     }
 
@@ -145,7 +238,11 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
             if (audioGranted) {
-                initVoskModel()
+                if (useSystemSpeechRecognizer) {
+                    startLocalSystemListening()
+                } else {
+                    initVoskModel()
+                }
             } else {
                 runOnUiThread {
                     statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। (माइक अनुमति दें)"
@@ -495,12 +592,12 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         return "बैटरी $pct प्रतिशत है।"
     }
 
-    override fun onResult(hypothesis: String?) {
+    private fun processHeardUtterance(rawHeardInput: String) {
         if ((SystemClock.elapsedRealtime() - activityCreatedAtMs) < STARTUP_IGNORE_WINDOW_MS) {
             return
         }
 
-        val rawHeard = extractHeardText(hypothesis).trim()
+        val rawHeard = rawHeardInput.trim()
         val spoken = rawHeard.lowercase(Locale.getDefault())
         if (spoken.isBlank()) return
 
@@ -590,6 +687,10 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             runOnUiThread { statusText.text = fullText }
             if (shouldSpeakOnce(intro)) speak(intro, speak = true)
         }
+    }
+
+    override fun onResult(hypothesis: String?) {
+        processHeardUtterance(extractHeardText(hypothesis))
     }
 
     override fun onFinalResult(hypothesis: String?) {}
@@ -689,6 +790,9 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     override fun onDestroy() {
+        isSystemListening = false
+        systemSpeechRecognizer?.destroy()
+        systemSpeechRecognizer = null
         speechService?.stop()
         speechService?.shutdown()
         recognizer?.close()
