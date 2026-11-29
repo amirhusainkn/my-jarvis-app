@@ -15,10 +15,13 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.BatteryManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -34,6 +37,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
@@ -53,10 +57,14 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var mediaPlayer: MediaPlayer? = null
     private var isModelReady: Boolean = false
 
-    // लोकल/सिस्टम SpeechRecognizer के लिए वेरिएबल्स
+    // लोकल/सिस्टम SpeechRecognizer और बोलने-सुनने की टाइमिंग के लिए वेरिएबल्स
     private var systemSpeechRecognizer: SpeechRecognizer? = null
     private var isSystemListening: Boolean = false
+    private var isMarcoSpeaking: Boolean = false
+    private var isPausedByUser: Boolean = false
     private val useSystemSpeechRecognizer: Boolean = true
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isActivityDestroyed: Boolean = false
 
     private var lastCommandKey: String = ""
     private var lastCommandTimeMs: Long = 0L
@@ -70,10 +78,13 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var pending500mLat: Double? = null
     private var pending500mLng: Double? = null
 
+    private val startupHindi = "आई एम मार्को सर, सभी सिस्टम एक्टिव हैं।"
+    private val startupEnglish = "I'm Marco, sir. All systems are active."
+
     private val noExactMatchHindi =
-        "सर, जिसकी तलाश थी, वह तो नहीं मिली है; लेकिन उससे मिलती-जुलती ये कुछ हैं। क्या इनमें से कोई काम की है?"
+        "सर ठीक वही चीज तो नहीं मिली है, लेकिन इससे मिलती-जुलती ये जानकारी मौजूद है।"
     private val noExactMatchEnglish =
-        "Sir, I didn't find what you were looking for, but here are a few similar ones. Is any of these useful?"
+        "Sir, I didn't find the exact match, but here is similar information."
 
     private val fiveHundredMeterPromptHindi =
         "सर, आप 500 मीटर की दूरी तय कर चुके हैं। अब इसके आगे अगर लोकेशन सेव करवानी है तो ओपन नेटवर्क करो ताकि मैं इस जगह को उस जगह को जो है अपने लोकल में संभालूं।"
@@ -86,13 +97,15 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     companion object {
         private const val PERMISSION_REQUEST_CODE = 1
         private const val SAMPLE_RATE = 16000.0f
-        private const val STARTUP_IGNORE_WINDOW_MS = 2500L
-        private const val SAME_COMMAND_COOLDOWN_MS = 2500L
-        private const val SAME_TEXT_REPEAT_GUARD_MS = 5000L
+        private const val STARTUP_IGNORE_WINDOW_MS = 2200L
+        private const val SAME_COMMAND_COOLDOWN_MS = 2200L
+        private const val SAME_TEXT_REPEAT_GUARD_MS = 4500L
+        private const val RESTART_LISTEN_DELAY_MS = 550L
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isActivityDestroyed = false
         activityCreatedAtMs = SystemClock.elapsedRealtime()
         dbHelper = MarcoDatabaseHelper(this)
 
@@ -102,7 +115,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
 
         statusText = TextView(this).apply {
-            text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव।"
+            text = startupHindi
             textSize = 15f
         }
 
@@ -118,28 +131,54 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), PERMISSION_REQUEST_CODE)
         } else {
             if (useSystemSpeechRecognizer) {
-                startLocalSystemListening()
+                scheduleLocalSystemListenRestart(800L)
             } else {
                 initVoskModel()
             }
         }
     }
 
+    private fun stopSystemListeningForSpeech() {
+        isSystemListening = false
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            systemSpeechRecognizer?.stopListening()
+            systemSpeechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleLocalSystemListenRestart(delayMs: Long = RESTART_LISTEN_DELAY_MS) {
+        if (!useSystemSpeechRecognizer || isActivityDestroyed || isPausedByUser) return
+        if (isMarcoSpeaking) return
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.postDelayed({
+            if (!isActivityDestroyed && useSystemSpeechRecognizer && !isMarcoSpeaking && !isPausedByUser) {
+                startLocalSystemListening()
+            }
+        }, delayMs)
+    }
+
     private fun setupLocalSystemSpeechRecognizer() {
         val appContext = applicationContext
         if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
             runOnUiThread {
-                statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। (लोकल स्पीच रिकग्निशन उपलब्ध नहीं)"
+                statusText.text = "$startupHindi (लोकल स्पीच रिकग्निशन उपलब्ध नहीं)"
             }
             return
         }
 
+        systemSpeechRecognizer?.destroy()
         systemSpeechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
             setRecognitionListener(object : android.speech.RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
+                    if (isMarcoSpeaking) {
+                        stopSystemListeningForSpeech()
+                        return
+                    }
                     isSystemListening = true
                     runOnUiThread {
-                        statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। सुन रहा हूँ..."
+                        statusText.text = "$startupHindi सुन रहा हूँ..."
                     }
                 }
 
@@ -155,19 +194,25 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
                 override fun onError(error: Int) {
                     isSystemListening = false
+                    if (isMarcoSpeaking || isPausedByUser) return
                     runOnUiThread {
-                        statusText.text = "सुनने में दिक्कत (कोड: $error)"
+                        statusText.text = "दोबारा सुनने के लिए तैयार हो रहा हूँ... (कोड: $error)"
                     }
+                    scheduleLocalSystemListenRestart(750L)
                 }
 
                 override fun onResults(results: Bundle?) {
                     isSystemListening = false
+                    if (isMarcoSpeaking) return
                     val heard = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
                     if (heard.isNotBlank()) {
                         processHeardUtterance(heard)
+                    }
+                    if (!isMarcoSpeaking && !isPausedByUser) {
+                        scheduleLocalSystemListenRestart(650L)
                     }
                 }
 
@@ -179,11 +224,15 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     private fun startLocalSystemListening() {
+        if (isActivityDestroyed || isMarcoSpeaking || isPausedByUser) return
         val appContext = applicationContext
         if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
             runOnUiThread {
                 statusText.text = "Didn't have the speech recognizer"
             }
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return
         }
         if (systemSpeechRecognizer == null) {
@@ -199,8 +248,26 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
 
-        runOnUiThread {
+        try {
+            systemSpeechRecognizer?.cancel()
             systemSpeechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            setupLocalSystemSpeechRecognizer()
+            scheduleLocalSystemListenRestart(950L)
+        }
+    }
+
+    private fun configureTtsLanguage(isEnglish: Boolean) {
+        if (isEnglish) {
+            val enStatus = tts?.setLanguage(Locale.US)
+            if (enStatus == TextToSpeech.LANG_MISSING_DATA || enStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.setLanguage(Locale.ENGLISH)
+            }
+        } else {
+            val hiStatus = tts?.setLanguage(Locale("hi", "IN"))
+            if (hiStatus == TextToSpeech.LANG_MISSING_DATA || hiStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts?.setLanguage(Locale.getDefault())
+            }
         }
     }
 
@@ -208,17 +275,28 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         val appContext = applicationContext
         tts = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val hiStatus = tts?.setLanguage(Locale("hi", "IN"))
-                if (hiStatus == TextToSpeech.LANG_MISSING_DATA || hiStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    val enStatus = tts?.setLanguage(Locale.US)
-                    if (enStatus == TextToSpeech.LANG_MISSING_DATA || enStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts?.setLanguage(Locale.getDefault())
+                configureTtsLanguage(isEnglish = false)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        isMarcoSpeaking = true
+                        stopSystemListeningForSpeech()
                     }
-                }
+
+                    override fun onDone(utteranceId: String?) {
+                        isMarcoSpeaking = false
+                        scheduleLocalSystemListenRestart(550L)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isMarcoSpeaking = false
+                        scheduleLocalSystemListenRestart(550L)
+                    }
+                })
                 ttsReady = true
                 if (!startupSpoken) {
                     startupSpoken = true
-                    speak("सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव।", speak = true)
+                    speak(startupHindi, speak = true, isEnglish = false)
                 }
             } else {
                 ttsReady = false
@@ -239,13 +317,13 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
             ) == PackageManager.PERMISSION_GRANTED
             if (audioGranted) {
                 if (useSystemSpeechRecognizer) {
-                    startLocalSystemListening()
+                    scheduleLocalSystemListenRestart(350L)
                 } else {
                     initVoskModel()
                 }
             } else {
                 runOnUiThread {
-                    statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। (माइक अनुमति दें)"
+                    statusText.text = "$startupHindi (माइक अनुमति दें)"
                 }
             }
         }
@@ -295,7 +373,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 speechService = SpeechService(recognizer, SAMPLE_RATE)
                 isModelReady = true
                 runOnUiThread {
-                    statusText.text = "सभी सिस्टम ऑनलाइन हैं सर, आई एम एक्टिव। सुन रहा हूँ..."
+                    statusText.text = "$startupHindi सुन रहा हूँ..."
                 }
                 speechService?.startListening(this)
             } catch (e: Exception) {
@@ -329,7 +407,6 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                     }
                     count = 1
                 } catch (_: Exception) {
-                    // खाली फ़ोल्डर या न खुलने वाले आइटम को सुरक्षित रूप से छोड़ दें
                 }
             }
         } catch (_: Exception) {
@@ -375,9 +452,10 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     private fun looksEnglish(text: String): Boolean {
-        val asciiLetters = text.count { it in 'a'..'z' || it in 'A'..'Z' }
         val devanagariLetters = text.count { it in '\u0900'..'\u097F' }
-        return asciiLetters > devanagariLetters
+        if (devanagariLetters > 0) return false
+        val asciiLetters = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+        return asciiLetters > 0
     }
 
     private fun getCurrentLocation(): Location? {
@@ -443,18 +521,29 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
     }
 
-    private fun getVisitsSummaryReply(isEnglish: Boolean): String {
+    private fun getVisitsSummaryReply(isEnglish: Boolean, monthOnly: Boolean): String {
         val db = dbHelper.readableDatabase
         val cursor = db.rawQuery("SELECT place_name, visited_at FROM visits ORDER BY id DESC", null)
         var totalCount = 0
         val recentPlaces = mutableListOf<String>()
-        val sdf = SimpleDateFormat("dd MMM hh:mm a", Locale("hi", "IN"))
+        val sdf = SimpleDateFormat("dd MMM hh:mm a", Locale.getDefault())
+
+        val nowCal = Calendar.getInstance()
+        val currentMonth = nowCal.get(Calendar.MONTH)
+        val currentYear = nowCal.get(Calendar.YEAR)
+        val itemCal = Calendar.getInstance()
 
         cursor.use {
             while (it.moveToNext()) {
-                totalCount++
-                val place = it.getString(0) ?: "जगह"
+                val place = it.getString(0) ?: if (isEnglish) "Place" else "जगह"
                 val ts = it.getLong(1)
+                if (monthOnly) {
+                    itemCal.timeInMillis = ts
+                    if (itemCal.get(Calendar.MONTH) != currentMonth || itemCal.get(Calendar.YEAR) != currentYear) {
+                        continue
+                    }
+                }
+                totalCount++
                 if (recentPlaces.size < 3) {
                     recentPlaces.add("$place (${sdf.format(Date(ts))})")
                 }
@@ -462,18 +551,34 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
 
         if (totalCount == 0) {
-            return if (isEnglish) {
-                "Sir, no visits are recorded in local memory yet."
+            return if (monthOnly) {
+                if (isEnglish) {
+                    "Sir, no visits are recorded for this month in local memory yet."
+                } else {
+                    "सर, इस महीने का कोई विज़िट रिकॉर्ड लोकल मेमोरी में दर्ज नहीं है।"
+                }
             } else {
-                "सर, लोकल मेमोरी में अभी तक बाहर जाने या विज़िट का कोई रिकॉर्ड दर्ज नहीं है।"
+                if (isEnglish) {
+                    "Sir, no visits are recorded in local memory yet."
+                } else {
+                    "सर, लोकल मेमोरी में अभी तक बाहर जाने या विज़िट का कोई रिकॉर्ड दर्ज नहीं है।"
+                }
             }
         }
 
         val listText = recentPlaces.joinToString(", ")
-        return if (isEnglish) {
-            "Sir, you have $totalCount recorded visits. Recent ones: $listText."
+        return if (monthOnly) {
+            if (isEnglish) {
+                "Sir, your record for this month shows $totalCount visits. Recent ones: $listText."
+            } else {
+                "सर, आपके इस महीने के रिकॉर्ड में कुल $totalCount विज़िट दर्ज हैं। हाल की जगहें: $listText।"
+            }
         } else {
-            "सर, अब तक कुल $totalCount विज़िट दर्ज हैं। हाल की जगहें: $listText।"
+            if (isEnglish) {
+                "Sir, you have $totalCount recorded visits. Recent ones: $listText."
+            } else {
+                "सर, अब तक कुल $totalCount विज़िट दर्ज हैं। हाल की जगहें: $listText।"
+            }
         }
     }
 
@@ -581,15 +686,31 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         return sixtyPercentMatches.take(3)
     }
 
-    private fun getBatteryInfoText(): String {
+    private fun getBatteryInfoText(isEnglish: Boolean): String {
         val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
         if (level < 0 || scale <= 0) {
-            return "बैटरी की जानकारी नहीं मिल सकी।"
+            return if (isEnglish) {
+                "Sir, battery information is not available right now."
+            } else {
+                "सर, बैटरी की जानकारी नहीं मिल सकी।"
+            }
         }
         val pct = (level * 100) / scale
-        return "बैटरी $pct प्रतिशत है।"
+        return if (isEnglish) {
+            "Sir, battery is at $pct percent."
+        } else {
+            "सर, बैटरी अभी $pct प्रतिशत है।"
+        }
+    }
+
+    private fun sayCheckAndResult(checkMsg: String, resultMsg: String, isEnglish: Boolean) {
+        val displayText = "$checkMsg\n$resultMsg"
+        runOnUiThread { statusText.text = displayText }
+        if (shouldSpeakOnce(resultMsg)) {
+            speak("$checkMsg $resultMsg", speak = true, isEnglish = isEnglish)
+        }
     }
 
     private fun processHeardUtterance(rawHeardInput: String) {
@@ -604,92 +725,219 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         val isEnglish = looksEnglish(rawHeard)
         val normalized = normalizeText(rawHeard)
 
+        // दोबारा काम शुरू करने का आदेश
+        val isStartWork = normalized.contains("kam shuru") || normalized.contains("kaam shuru") ||
+            normalized.contains("काम शुरू") || normalized.contains("start work") ||
+            normalized.contains("begin work") || normalized.contains("shuru karte")
+        if (isStartWork && canRunCommand("start_work")) {
+            isPausedByUser = false
+            val reply = if (isEnglish) {
+                "Yes, sir, what are your orders? All systems are active."
+            } else {
+                "यस सर, क्या हुक्म है? सारे सिस्टम एक्टिव हैं।"
+            }
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // अस्थायी रूप से रुकने का आदेश
+        val isPause = normalized.contains("ruko") || normalized.contains("रुको") ||
+            normalized.contains("chup raho") || normalized.contains("pause") || normalized.contains("stop listening")
+        if (isPause && canRunCommand("pause_marco")) {
+            isPausedByUser = true
+            stopSystemListeningForSpeech()
+            val reply = if (isEnglish) {
+                "Standing by, sir. Say start work whenever you need me."
+            } else {
+                "ठीक है सर, मैं रुकता हूँ। ज़रूरत पड़ने पर काम शुरू करने को कहें।"
+            }
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // हालचाल पूछना
+        val isHowAreYou = normalized.contains("kaise ho") || normalized.contains("kaisa hai") ||
+            normalized.contains("कैसे हो") || normalized.contains("how are you") || normalized.contains("how r u")
+        if (isHowAreYou && canRunCommand("how_are_you")) {
+            val reply = if (isEnglish) {
+                "I am good, sir. I enjoy talking to you."
+            } else {
+                "जी सर, मैं ठीक हूँ। आपसे बात करके मुझे अच्छा लगता है।"
+            }
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // 500 मीटर अनुमति ("हाँ कर दो" / "नहीं")
         if (awaiting500mNetworkPermission) {
-            val isYes = normalized.contains("haan") || normalized.contains("han") || normalized.contains("हाँ") ||
-                normalized.contains("yes") || normalized.contains("ok") || normalized.contains("okay") ||
-                normalized.contains("anumati") || normalized.contains("अनुमति") || normalized.contains("allow")
             val isNo = normalized.contains("nahi") || normalized.contains("nahin") || normalized.contains("नहीं") ||
                 normalized.contains("no") || normalized.contains("mat") || normalized.contains("मत")
+            val isYes = !isNo && (
+                normalized.contains("haan") || normalized.contains("han") || normalized.contains("हाँ") ||
+                    normalized.contains("yes") || normalized.contains("ok") || normalized.contains("okay") ||
+                    normalized.contains("anumati") || normalized.contains("अनुमति") || normalized.contains("allow") ||
+                    normalized.contains("kar do") || normalized.contains("कर दो") || normalized.contains("do it")
+                )
 
             if (isYes && canRunCommand("perm_yes")) {
                 val reply = handle500mPermissionResponse(isApproved = true, isEnglish = isEnglish)
                 runOnUiThread { statusText.text = reply }
-                if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+                if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
                 return
             }
             if (isNo && canRunCommand("perm_no")) {
                 val reply = handle500mPermissionResponse(isApproved = false, isEnglish = isEnglish)
                 runOnUiThread { statusText.text = reply }
-                if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+                if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
                 return
             }
         }
 
+        // घर सेव करना
         val isSaveHome = (normalized.contains("ghar") && (normalized.contains("save") || normalized.contains("mark") || normalized.contains("set") || normalized.contains("सेव") || normalized.contains("मार्क") || normalized.contains("करो"))) ||
             (normalized.contains("save") && (normalized.contains("home") || normalized.contains("place")))
         if (isSaveHome && canRunCommand("save_home")) {
+            val checkMsg = if (isEnglish) "Checking location, sir." else "सर, लोकेशन चेक की जा रही है।"
             val reply = markCurrentLocationAsHome(isEnglish)
-            runOnUiThread { statusText.text = reply }
-            if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+            sayCheckAndResult(checkMsg, reply, isEnglish)
             return
         }
 
+        // विज़िट्स (महीने का या कुल/दिन का हिसाब)
+        val isMonthOnly = normalized.contains("mahine") || normalized.contains("mahina") ||
+            normalized.contains("महीने") || normalized.contains("महीना") || normalized.contains("month")
         val isVisitsQuery = normalized.contains("kitni bar") || normalized.contains("kitni baar") ||
             normalized.contains("kab kab") || normalized.contains("kab-kab") ||
             normalized.contains("bahar gaya") || normalized.contains("bahar gaye") ||
             normalized.contains("visit") || normalized.contains("visits") ||
-            normalized.contains("कब कब") || normalized.contains("कितनी बार") || normalized.contains("विज़िट")
+            normalized.contains("कब कब") || normalized.contains("कितनी बार") || normalized.contains("विज़िट") ||
+            isMonthOnly
         if (isVisitsQuery && canRunCommand("visits")) {
-            val reply = getVisitsSummaryReply(isEnglish)
-            runOnUiThread { statusText.text = reply }
-            if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+            val checkMsg = if (isEnglish) "Checking records, sir." else "सर, रिकॉर्ड चेक किया जा रहा है।"
+            val reply = getVisitsSummaryReply(isEnglish, monthOnly = isMonthOnly)
+            sayCheckAndResult(checkMsg, reply, isEnglish)
             return
         }
 
+        // 500 मीटर / लोकेशन जाँच
         if ((normalized.contains("500") || normalized.contains("meter") || normalized.contains("मीटर") || normalized.contains("location") || normalized.contains("लोकेशन")) && canRunCommand("500m")) {
+            val checkMsg = if (isEnglish) "Checking location, sir." else "सर, लोकेशन चेक की जा रही है।"
             val reply = evaluate500MeterLocalRule(isEnglish)
-            runOnUiThread { statusText.text = reply }
-            if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+            sayCheckAndResult(checkMsg, reply, isEnglish)
             return
         }
 
-        if (spoken.contains("time") || spoken.contains("टाइम") || spoken.contains("समय")) {
+        // टाइम पूरा होने की सूचना ("आपका टाइम हो गया" / "time is up")
+        val isTimeUp = (normalized.contains("time") && normalized.contains("up")) ||
+            (normalized.contains("टाइम") && normalized.contains("हो गया")) ||
+            (normalized.contains("समय") && normalized.contains("हो गया")) ||
+            normalized.contains("waqt ho gaya") || normalized.contains("वक्त हो गया")
+        if (isTimeUp && canRunCommand("time_up")) {
+            val reply = if (isEnglish) {
+                "Sir, your time is up."
+            } else {
+                "सर, आपका टाइम हो गया है।"
+            }
+            runOnUiThread { statusText.text = reply }
+            if (shouldSpeakOnce(reply)) speak(reply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // टाइम पूछना (ऑफ़लाइन)
+        if (spoken.contains("time") || spoken.contains("टाइम") || spoken.contains("समय") || spoken.contains("वक्त") || spoken.contains("waqt")) {
             if (!canRunCommand("time")) return
             val currentTime = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
-            val reply = "अभी समय $currentTime हो रहा है।"
-            runOnUiThread {
-                statusText.text = reply
+            val checkMsg = if (isEnglish) "Checking the time, sir." else "सर, टाइम चेक किया जा रहा है।"
+            val reply = if (isEnglish) {
+                "Time is $currentTime, sir."
+            } else {
+                "सर, अभी वक्त $currentTime हो रहा है।"
             }
-            if (shouldSpeakOnce(reply)) {
-                speak(reply, speak = true)
-            }
+            sayCheckAndResult(checkMsg, reply, isEnglish)
             return
         }
 
+        // बैटरी पूछना
         if ((spoken.contains("battery") || spoken.contains("बैटरी")) && canRunCommand("battery")) {
-            val reply = getBatteryInfoText()
-            runOnUiThread { statusText.text = reply }
-            if (shouldSpeakOnce(reply)) speak(reply, speak = true)
+            val checkMsg = if (isEnglish) "Checking battery, sir." else "सर, बैटरी चेक की जा रही है।"
+            val reply = getBatteryInfoText(isEnglish)
+            sayCheckAndResult(checkMsg, reply, isEnglish)
             return
         }
 
+        // अतिरिक्त ऑफ़लाइन बातचीत के वाक्य (~350 शब्द संवाद लॉजिक)
+        val extraReply = getExtraOfflineConversationReply(normalized, isEnglish)
+        if (extraReply != null && canRunCommand("extra_chat")) {
+            runOnUiThread { statusText.text = extraReply }
+            if (shouldSpeakOnce(extraReply)) speak(extraReply, speak = true, isEnglish = isEnglish)
+            return
+        }
+
+        // सीखे हुए सवाल-जवाब (पूरा मैच)
         val exactAnswer = findExactLearnedAnswer(normalized)
         if (exactAnswer != null && canRunCommand("learned_exact")) {
             runOnUiThread { statusText.text = exactAnswer }
-            if (shouldSpeakOnce(exactAnswer)) speak(exactAnswer, speak = true)
+            if (shouldSpeakOnce(exactAnswer)) speak(exactAnswer, speak = true, isEnglish = looksEnglish(exactAnswer))
             return
         }
 
+        // मिलती-जुलती जानकारी (60% मैच)
         val similarAnswers = findSimilarLearnedAnswers(normalized)
         if (similarAnswers.isNotEmpty() && canRunCommand("learned_similar")) {
             val intro = if (isEnglish) noExactMatchEnglish else noExactMatchHindi
             val fullText = "$intro\n\n• " + similarAnswers.joinToString("\n• ")
             runOnUiThread { statusText.text = fullText }
-            if (shouldSpeakOnce(intro)) speak(intro, speak = true)
+            if (shouldSpeakOnce(intro)) speak(intro, speak = true, isEnglish = isEnglish)
         }
     }
 
+    private fun getExtraOfflineConversationReply(norm: String, isEnglish: Boolean): String? {
+        if (norm.contains("offline") || norm.contains("ऑफलाइन") || norm.contains("नेटवर्क") || norm.contains("internet")) {
+            return if (isEnglish) {
+                "Yes, sir, I am running in offline mode using your local phone speech and local database."
+            } else {
+                "जी सर, मैं ऑफ़लाइन मोड में आपके फ़ोन के लोकल सिस्टम और लोकल डेटाबेस के साथ काम कर रहा हूँ।"
+            }
+        }
+        if (norm.contains("madad") || norm.contains("मदद") || norm.contains("help") || norm.contains("kya kar sakte")) {
+            return if (isEnglish) {
+                "Sir, I can check time and battery, save home, track 500 meters, show visit history, and recall local notes."
+            } else {
+                "सर, मैं टाइम और बैटरी बता सकता हूँ, घर सेव कर सकता हूँ, 500 मीटर दूरी देख सकता हूँ, विज़िट रिकॉर्ड बता सकता हूँ और सेव बातें सुना सकता हूँ।"
+            }
+        }
+        if (norm.contains("shukriya") || norm.contains("dhanyawad") || norm.contains("शुक्रिया") || norm.contains("धन्यवाद") || norm.contains("thank you") || norm.contains("thanks")) {
+            return if (isEnglish) {
+                "You are welcome, sir. Always ready for your command."
+            } else {
+                "आपका स्वागत है सर। मैं हमेशा आपके आदेश के लिए तैयार हूँ।"
+            }
+        }
+        if (norm.contains("good morning") || norm.contains("suprabhat") || norm.contains("सुप्रभात")) {
+            return if (isEnglish) {
+                "Good morning, sir. All systems are active."
+            } else {
+                "सुप्रभात सर। सभी सिस्टम एक्टिव हैं।"
+            }
+        }
+        if (norm.contains("good night") || norm.contains("shubh ratri") || norm.contains("शुभ रात्रि")) {
+            return if (isEnglish) {
+                "Good night, sir. Local memory and records remain safe."
+            } else {
+                "शुभ रात्रि सर। लोकल मेमोरी और रिकॉर्ड सुरक्षित हैं।"
+            }
+        }
+        if (norm.contains("kaun ho") || norm.contains("who are you") || norm.contains("tumhara naam") || norm.contains("आपका नाम")) {
+            return if (isEnglish) startupEnglish else startupHindi
+        }
+        return null
+    }
+
     override fun onResult(hypothesis: String?) {
+        if (isMarcoSpeaking) return
         processHeardUtterance(extractHeardText(hypothesis))
     }
 
@@ -703,25 +951,32 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     override fun onTimeout() {
-        if (isModelReady) {
+        if (isModelReady && !isMarcoSpeaking) {
             speechService?.startListening(this)
         }
     }
 
-    fun speak(text: String, speak: Boolean = true) {
+    fun speak(text: String, speak: Boolean = true, isEnglish: Boolean = false) {
         if (!speak || text.isBlank()) return
+        isMarcoSpeaking = true
+        stopSystemListeningForSpeech()
 
         val hasElevenLabsKey = elevenLabsApiKey.isNotBlank() && elevenLabsApiKey != "YOUR_ELEVENLABS_API_KEY"
         if (hasElevenLabsKey) {
-            speakOnlineElevenLabs(text)
+            speakOnlineElevenLabs(text, isEnglish)
         } else {
-            speakOfflineLocal(text)
+            speakOfflineLocal(text, isEnglish)
         }
     }
 
-    private fun speakOfflineLocal(text: String) {
+    private fun speakOfflineLocal(text: String, isEnglish: Boolean) {
         runOnUiThread {
-            if (!ttsReady || text.isBlank()) return@runOnUiThread
+            if (!ttsReady || text.isBlank()) {
+                isMarcoSpeaking = false
+                scheduleLocalSystemListenRestart(500L)
+                return@runOnUiThread
+            }
+            configureTtsLanguage(isEnglish)
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
@@ -729,7 +984,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
         }
     }
 
-    private fun speakOnlineElevenLabs(text: String) {
+    private fun speakOnlineElevenLabs(text: String, isEnglish: Boolean) {
         Thread {
             try {
                 val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$elevenLabsVoiceId")
@@ -758,19 +1013,19 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                         }
                     }
                     runOnUiThread {
-                        playMp3File(tempFile, text)
+                        playMp3File(tempFile, text, isEnglish)
                     }
                 } else {
-                    speakOfflineLocal(text)
+                    speakOfflineLocal(text, isEnglish)
                 }
                 conn.disconnect()
             } catch (_: Exception) {
-                speakOfflineLocal(text)
+                speakOfflineLocal(text, isEnglish)
             }
         }.start()
     }
 
-    private fun playMp3File(file: File, fallbackText: String) {
+    private fun playMp3File(file: File, fallbackText: String, isEnglish: Boolean) {
         try {
             mediaPlayer?.release()
             mediaPlayer = MediaPlayer().apply {
@@ -781,16 +1036,29 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                         .build()
                 )
                 setDataSource(file.absolutePath)
+                setOnCompletionListener {
+                    isMarcoSpeaking = false
+                    scheduleLocalSystemListenRestart(550L)
+                }
+                setOnErrorListener { _, _, _ ->
+                    isMarcoSpeaking = false
+                    speakOfflineLocal(fallbackText, isEnglish)
+                    true
+                }
                 prepare()
                 start()
             }
         } catch (_: Exception) {
-            speakOfflineLocal(fallbackText)
+            isMarcoSpeaking = false
+            speakOfflineLocal(fallbackText, isEnglish)
         }
     }
 
     override fun onDestroy() {
+        isActivityDestroyed = true
+        isMarcoSpeaking = false
         isSystemListening = false
+        mainHandler.removeCallbacksAndMessages(null)
         systemSpeechRecognizer?.destroy()
         systemSpeechRecognizer = null
         speechService?.stop()
